@@ -53,7 +53,7 @@ def keep_alive():
 # ============================================
 
 # 👇 এখানে আপনার আসল বট টোকেনটি বসিয়ে দিন (যদি Render Environment এ না দেন)
-MY_DIRECT_BOT_TOKEN = "8593556780:AAEwL7fY7BNvZyzV5gPHPBv8tSmkuZq8U9Q" 
+MY_DIRECT_BOT_TOKEN = "8593556780:AAGzIOH8pEcVWSLtWSvG5zYFuiGbmtINdlo" 
 
 # Render Environment চেক করবে, না পেলে উপরের টোকেন ব্যবহার করবে
 BOT_TOKEN = os.getenv("BOT_TOKEN") or MY_DIRECT_BOT_TOKEN
@@ -106,6 +106,10 @@ def get_dhaka_today_str():
     dhaka_time = datetime.utcnow() + timedelta(hours=6)
     return dhaka_time.strftime("%Y-%m-%d")
 
+def get_dhaka_formatted_time():
+    dhaka_time = datetime.utcnow() + timedelta(hours=6)
+    return dhaka_time.strftime("%d %b %Y, %I:%M %p")
+
 def load_db():
     with db_lock:
         default_db = {
@@ -132,11 +136,11 @@ def load_db():
                 "help_text": "If you face any issues, send your query here for support."
             },
             "tasks": {
-                "shortlink": {"desc": "Complete Shortlink Task", "link": "https://example.com/short", "rate": 0.05, "limit": 10},
-                "captcha": {"desc": "Solve Images or Text Captchas", "rate": 0.02, "limit": 20},
-                "micro_task": {"desc": "Join Channel & Submit Screenshot Proof", "link": "https://t.me/example", "req": "Send Screenshot", "rate": 0.10, "limit": 5},
-                "survey": {"desc": "Complete App Install or Survey", "link": "https://example.com/survey", "rate": 0.50, "limit": 2},
-                "watch_ads": {"desc": "Watch Video Ads", "link": "https://example.com/ads", "rate": 0.01, "limit": 15}
+                "shortlink": {"desc": "Complete Shortlink Task", "link": "https://example.com/short", "rate": 0.05, "limit": 10, "enabled": True},
+                "captcha": {"desc": "Solve Images or Text Captchas", "rate": 0.02, "limit": 20, "enabled": True},
+                "micro_task": {"desc": "Join Channel & Submit Screenshot Proof", "link": "https://t.me/example", "req": "Send Screenshot", "rate": 0.10, "limit": 5, "enabled": True},
+                "survey": {"desc": "Complete App Install or Survey", "link": "https://example.com/survey", "rate": 0.50, "limit": 2, "enabled": True},
+                "watch_ads": {"desc": "Watch Video Ads", "link": "https://example.com/ads", "rate": 0.01, "limit": 15, "enabled": True}
             },
             "unlock_conditions": {
                 "task_earn": {"ref": 2, "tasks": 0},
@@ -147,7 +151,13 @@ def load_db():
             "pending_proofs": {},
             "pending_withdraws": {},
             "ip_tracker": {},
-            "transactions": []
+            "transactions": [],
+            "promo_codes": {},
+            "withdraw_mode": "manual",        # "manual", "auto", "paused"
+            "auto_withdraw_limit": 20.0,
+            "receipt_style": "vip",           # "vip", "gold", "slip"
+            "receipt_masking": True,
+            "campaign_bonus_total": {}
         }
 
         if not os.path.exists(DATA_FILE):
@@ -164,6 +174,9 @@ def load_db():
                 for key, val in default_db.items():
                     if key not in data:
                         data[key] = val
+                for t_key, t_val in default_db["tasks"].items():
+                    if t_key in data["tasks"] and "enabled" not in data["tasks"][t_key]:
+                        data["tasks"][t_key]["enabled"] = True
                 return data
         except Exception as e:
             logging.error(f"Error loading DB: {e}")
@@ -202,13 +215,15 @@ def get_user(user_id, name="User", username=""):
                 "ref_rewarded": False,
                 "referrals": 0,
                 "referral_list": [],
+                "flagged_referrals": [],
                 "daily_bonus_claimed": False,
                 "last_bonus_date": "",
                 "last_active": time.time(),
                 "device_id": None,
                 "state": None,
                 "temp_data": {},
-                "daily_task_counts": {today_str: {}}
+                "daily_task_counts": {today_str: {}},
+                "redeemed_promos": []
             }
             save_db(data)
         else:
@@ -219,6 +234,10 @@ def get_user(user_id, name="User", username=""):
                 data["users"][uid]["daily_task_counts"] = {}
             if today_str not in data["users"][uid]["daily_task_counts"]:
                 data["users"][uid]["daily_task_counts"][today_str] = {}
+            if "redeemed_promos" not in data["users"][uid]:
+                data["users"][uid]["redeemed_promos"] = []
+            if "flagged_referrals" not in data["users"][uid]:
+                data["users"][uid]["flagged_referrals"] = []
             save_db(data)
         return data["users"][uid]
 
@@ -246,6 +265,143 @@ def add_transaction(user_id, tx_type, amount, desc):
         }
         data["transactions"].append(tx)
         save_db(data)
+
+# ============================================
+# --- RECEIPT & MASKING HELPERS ---
+# ============================================
+def mask_phone_number(phone: str, enabled: bool = True) -> str:
+    s = str(phone)
+    if not enabled:
+        return s
+    digits = re.sub(r"\D", "", s)
+    if len(digits) >= 8:
+        return f"{digits[:5]}***{digits[-3:]}"
+    if len(digits) >= 4:
+        return f"{digits[:2]}***{digits[-2:]}"
+    return "***"
+
+def mask_user_id(uid, enabled: bool = True) -> str:
+    s = str(uid)
+    if not enabled:
+        return s
+    if len(s) >= 6:
+        return f"{s[:4]}***{s[-3:]}"
+    return s
+
+def send_channel_payment_receipt(channel_username: str, user_id, user_name: str, method: str, wallet: str, amount: float, receipt_id: str = None, style: str = None, masking: bool = None):
+    if not channel_username:
+        return
+    data = load_db()
+    use_style = style or data.get("receipt_style", "vip")
+    use_mask = data.get("receipt_masking", True) if masking is None else masking
+
+    if not receipt_id:
+        receipt_id = f"#ORD-{random.randint(100000, 999999)}"
+    elif not str(receipt_id).startswith("#"):
+        receipt_id = f"#{receipt_id}"
+
+    masked_wallet = mask_phone_number(wallet, use_mask)
+    masked_uid = mask_user_id(user_id, use_mask)
+    now_str = get_dhaka_formatted_time()
+    clean_name = (user_name or "User").replace("<", "&lt;").replace(">", "&gt;")
+    clean_method = (method or "Wallet").replace("<", "&lt;").replace(">", "&gt;")
+    amt_str = f"{float(amount):.2f}"
+
+    if use_style == "gold":
+        msg_text = (
+            "✦━━━━━━━━━━━━━━━━━━━━━━✦\n"
+            "   👑 𝐈𝐍𝐒𝐓𝐀𝐍𝐓 𝐏𝐀𝐘𝐎𝐔𝐓𝐄 𝐋𝐎𝐆 👑\n"
+            "✦━━━━━━━━━━━━━━━━━━━━━━✦\n\n"
+            f"🆔 <b>Order:</b> <code>{receipt_id}</code>\n"
+            f"🙋 <b>User:</b> {clean_name} (<code>{masked_uid}</code>)\n"
+            f"💳 <b>Method:</b> <b>{clean_method}</b> ➔ <code>{masked_wallet}</code>\n"
+            f"💵 <b>Amount:</b> <b>{amt_str} টাকা</b>\n"
+            "🛡️ <b>Security:</b> Passed ✅\n"
+            f"🕒 <b>Time:</b> {now_str}\n\n"
+            "✦━━━━━━━━━━━━━━━━━━━━━━✦\n"
+            "<i>🚀 আপনিও রেফার ও টাস্কে আয় করুন!</i>"
+        )
+    elif use_style == "slip":
+        msg_text = (
+            "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
+            "┃   🏦 𝐎𝐅𝐅𝐈𝐂𝐈𝐀𝐋 𝐏𝐀𝐘𝐌𝐄𝐍𝐓 𝐒𝐋𝐈𝐏   ┃\n"
+            "┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛\n\n"
+            f"🆔 <b>Order:</b> <code>{receipt_id}</code>\n"
+            f"🙋 <b>User:</b> {clean_name} (<code>{masked_uid}</code>)\n"
+            f"💳 <b>Method:</b> <b>{clean_method}</b> ➔ <code>{masked_wallet}</code>\n"
+            f"💵 <b>Amount:</b> <b>{amt_str} টাকা</b>\n"
+            "🛡️ <b>Security:</b> Passed ✅\n"
+            f"🕒 <b>Time:</b> {now_str}\n\n"
+            "┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓\n"
+            "<i>🚀 আপনিও রেফার ও টাস্কে আয় করুন!</i>"
+        )
+    else:
+        msg_text = (
+            "⚡════════════════════════════⚡\n"
+            "   🔥 𝐕𝐈𝐏 𝐖𝐈𝐓𝐇𝐃𝐑𝐀𝐖𝐀𝐋 𝐏𝐀𝐈𝐃 🔥\n"
+            "⚡════════════════════════════⚡\n\n"
+            f"🆔 <b>Order:</b> <code>{receipt_id}</code>\n"
+            f"🙋 <b>User:</b> {clean_name} (<code>{masked_uid}</code>)\n"
+            f"💳 <b>Method:</b> <b>{clean_method}</b> ➔ <code>{masked_wallet}</code>\n"
+            f"💵 <b>Amount:</b> <b>{amt_str} টাকা</b>\n"
+            "🛡️ <b>Security:</b> Passed ✅\n"
+            f"🕒 <b>Time:</b> {now_str}\n\n"
+            "⚡════════════════════════════⚡\n"
+            "<i>🚀 আপনিও রেফার ও টাস্কে আয় করুন!</i>"
+        )
+
+    markup = InlineKeyboardMarkup(row_width=1)
+    try:
+        bot_uname = bot.get_me().username
+        markup.add(make_inline_button("🚀 Open Bot Now", url=f"https://t.me/{bot_uname}?start=paid", style="success"))
+    except Exception as e:
+        logging.warning(f"Could not fetch bot username for receipt button: {e}")
+        markup = None
+
+    try:
+        bot.send_message(channel_username, msg_text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+    except Exception as e:
+        logging.error(f"Failed to send receipt to channel {channel_username}: {e}")
+
+def build_broadcast_markup(btn_raw: str):
+    if not btn_raw or btn_raw.strip().lower() == "skip":
+        return None
+    markup = InlineKeyboardMarkup(row_width=1)
+    has_btn = False
+    for line in btn_raw.strip().splitlines():
+        if "|" not in line:
+            continue
+        parts = line.split("|", 1)
+        b_text = parts[0].strip()
+        b_url = parts[1].strip()
+        if b_text and (b_url.startswith("http://") or b_url.startswith("https://") or b_url.startswith("tg://")):
+            markup.add(make_inline_button(b_text, url=b_url, style="success"))
+            has_btn = True
+    return markup if has_btn else None
+
+def execute_leaderboard_payout(data, manual_trigger=False):
+    users = data.get("users", {})
+    sorted_users = sorted(users.items(), key=lambda x: x[1].get("referrals", 0), reverse=True)[:3]
+    prizes = data.get("leaderboard_prizes", [10.0, 4.0, 1.0])
+    awarded_summary = []
+
+    for idx, (uid, u_data) in enumerate(sorted_users):
+        if idx < len(prizes) and u_data.get("referrals", 0) > 0:
+            pz = float(prizes[idx])
+            data["users"][uid]["balance"] += pz
+            add_transaction(uid, "leaderboard", pz, f"Leaderboard Rank #{idx+1} Reward")
+            awarded_summary.append(f"#{idx+1} <code>{uid}</code>: {pz:.2f} টাকা")
+            try:
+                bot.send_message(int(uid), f"🎉 <b>অভিনন্দন!</b> আপনি লিডারবোর্ডে <b>#{idx+1}</b> স্থান অর্জন করায় <b>{pz:.2f} টাকা</b> বোনাস পেয়েছেন!", parse_mode="HTML")
+            except Exception as e:
+                logging.error(f"Failed to notify leaderboard winner {uid}: {e}")
+
+    for uid in data["users"]:
+        data["users"][uid]["referrals"] = 0
+
+    cycle_id = (datetime.utcnow() + timedelta(hours=6)).strftime("%Y-W%U") + (f"-MAN-{int(time.time())}" if manual_trigger else "")
+    data.setdefault("leaderboard_history", []).append(cycle_id)
+    return awarded_summary
 
 # ============================================
 # --- IMAGE CAPTCHA GENERATOR ---
@@ -330,7 +486,8 @@ def get_my_works_menu():
     markup = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     markup.add(KeyboardButton("🎯 𝑻𝒂𝒔𝒌 & 𝑬𝒂𝒓𝒏"), KeyboardButton("📺 𝑾𝒂𝒕𝒄𝒉 𝑨𝒅𝒔"))
     markup.add(KeyboardButton("🌐 𝑺𝒉𝒐𝒓𝒕𝒍𝒊𝒏𝒌 𝑩𝒐𝒏𝒖𝒔"), KeyboardButton("📋 𝑺𝒖𝒓𝒗𝒆𝒚 & 𝑮𝒂𝒎𝒆𝒔"))
-    markup.add(KeyboardButton("⌨️ 𝑪𝒂𝒑𝒕𝒄𝒉𝒂 𝑬𝒂𝒓𝒏"), KeyboardButton("🔙 Back"))
+    markup.add(KeyboardButton("⌨️ 𝑪𝒂𝒑𝒕𝒄𝒉𝒂 𝑬𝒂𝒓𝒏"), KeyboardButton("🎟️ 𝑷𝒓𝒐𝒎𝒐 𝑪𝒐𝒅𝒆"))
+    markup.add(KeyboardButton("🔙 Back"))
     return markup
 
 def get_admin_inline_menu():
@@ -392,6 +549,23 @@ def get_admin_inline_menu():
         make_inline_button("🔄 Restart Server", callback_data="adm_restart", style="danger")
     )
     markup.add(
+        make_inline_button("🔍 Inspect User", callback_data="adm_inspect_user", style="primary"),
+        make_inline_button("🎁 Bulk Bonus / Reset", callback_data="adm_bulk_bonus_menu", style="success")
+    )
+    markup.add(
+        make_inline_button("🌳 Refer Tree & Fraud", callback_data="adm_refer_tree", style="primary"),
+        make_inline_button("⚙️ Auto-Withdraw Mode", callback_data="adm_wd_mode_menu", style="primary")
+    )
+    markup.add(
+        make_inline_button("🧾 Receipt Style & Mask", callback_data="adm_receipt_cfg", style="primary"),
+        make_inline_button("📄 Export WD Report", callback_data="adm_export_wd_report", style="primary")
+    )
+    markup.add(
+        make_inline_button("🎟️ Set Promo Code", callback_data="adm_set_promo", style="success"),
+        make_inline_button("🎛️ Task ON/OFF & Reset", callback_data="adm_task_toggle_menu", style="primary")
+    )
+    markup.add(
+        make_inline_button("🏆 Force Leaderboard Now", callback_data="adm_force_lb_now", style="success"),
         make_inline_button("❌ Close Panel", callback_data="adm_close", style="danger")
     )
     return markup
@@ -416,23 +590,7 @@ def leaderboard_reset_cron():
                 if cycle_id in data.get("leaderboard_history", []):
                     continue
 
-                users = data.get("users", {})
-                sorted_users = sorted(users.items(), key=lambda x: x[1].get("referrals", 0), reverse=True)[:3]
-                prizes = data.get("leaderboard_prizes", [10.0, 4.0, 1.0])
-
-                for idx, (uid, u_data) in enumerate(sorted_users):
-                    if idx < len(prizes) and u_data.get("referrals", 0) > 0:
-                        pz = prizes[idx]
-                        data["users"][uid]["balance"] += pz
-                        add_transaction(uid, "leaderboard", pz, f"Leaderboard Rank #{idx+1} Reward")
-                        try:
-                            bot.send_message(int(uid), f"🎉 <b>অভিনন্দন!</b> আপনি সাপ্তাহিক লিডারবোর্ডে <b>#{idx+1}</b> স্থান অর্জন করায় <b>{pz} টাকা</b> বোনাস পেয়েছেন!", parse_mode="HTML")
-                        except Exception as e:
-                            logging.error(f"Failed to notify leaderboard winner {uid}: {e}")
-
-                for uid in data["users"]:
-                    data["users"][uid]["referrals"] = 0
-                data.setdefault("leaderboard_history", []).append(cycle_id)
+                execute_leaderboard_payout(data, manual_trigger=False)
                 save_db(data)
         except Exception as e:
             logging.error(f"Leaderboard Cron Error: {e}")
@@ -501,6 +659,7 @@ def start_cmd(message):
 def callback_handler(call):
     user_id = call.from_user.id
     data = load_db()
+    user = get_user(user_id, call.from_user.first_name, call.from_user.username or "")
 
     if call.data == "verify_join":
         left = check_force_join(user_id)
@@ -515,21 +674,38 @@ def callback_handler(call):
                 ref_id = str(user["referred_by"])
                 if ref_id in data["users"]:
                     bonus = data.get("ref_bonus_verify", 0.40)
-                    data["users"][ref_id]["balance"] += bonus
-                    data["users"][ref_id]["total_ref_bonus"] += bonus
-                    data["users"][ref_id]["referrals"] += 1
-                    data["users"][ref_id]["referral_list"].append({
-                        "id": user_id,
-                        "name": call.from_user.first_name,
-                        "username": call.from_user.username or ""
-                    })
-                    data["users"][str(user_id)]["ref_rewarded"] = True
-                    add_transaction(ref_id, "referral_bonus", bonus, f"Referral reward for user {user_id}")
-                    save_db(data)
-                    try:
-                        bot.send_message(ref_id, f"🎉 <b>New Referral Verification!</b>\nআপনি রেফার বোনাস <b>{bonus} টাকা</b> পেয়েছেন!", parse_mode="HTML")
-                    except Exception as e:
-                        pass
+                    ref_u = data["users"][ref_id]
+                    is_rapid_or_rejected = (ref_u.get("referrals", 0) >= 15) or (ref_u.get("rejected_tasks", 0) >= 3)
+                    if data.get("anti_fraud_enabled", True) and is_rapid_or_rejected:
+                        ref_u.setdefault("flagged_referrals", []).append({
+                            "id": user_id,
+                            "name": call.from_user.first_name,
+                            "username": call.from_user.username or "",
+                            "reason": "Suspicious rapid/rejected activity",
+                            "time": time.strftime("%Y-%m-%d %H:%M:%S")
+                        })
+                        data["users"][str(user_id)]["ref_rewarded"] = True
+                        save_db(data)
+                        try:
+                            bot.send_message(ADMIN_ID, f"🚩 <b>Flagged Referral!</b> Ref <code>{ref_id}</code> invited <code>{user_id}</code>.", parse_mode="HTML")
+                        except Exception:
+                            pass
+                    else:
+                        data["users"][ref_id]["balance"] += bonus
+                        data["users"][ref_id]["total_ref_bonus"] += bonus
+                        data["users"][ref_id]["referrals"] += 1
+                        data["users"][ref_id]["referral_list"].append({
+                            "id": user_id,
+                            "name": call.from_user.first_name,
+                            "username": call.from_user.username or ""
+                        })
+                        data["users"][str(user_id)]["ref_rewarded"] = True
+                        add_transaction(ref_id, "referral_bonus", bonus, f"Referral reward for user {user_id}")
+                        save_db(data)
+                        try:
+                            bot.send_message(ref_id, f"🎉 <b>New Referral Verification!</b>\nআপনি রেফার বোনাস <b>{bonus} টাকা</b> পেয়েছেন!", parse_mode="HTML")
+                        except Exception as e:
+                            pass
 
         try:
             bot.delete_message(call.message.chat.id, call.message.message_id)
@@ -558,6 +734,9 @@ def callback_handler(call):
         bot.send_message(call.message.chat.id, f"🎉 <b>দৈনিক বোনাস সফলভাবে অ্যাকাউন্টে যোগ করা হয়েছে: {b_amt} টাকা</b>", parse_mode="HTML")
 
     elif call.data in ["select_wd_bkash", "select_wd_nagad"]:
+        if data.get("withdraw_mode") == "paused":
+            bot.answer_callback_query(call.id, "⏸️ উইথড্র সিস্টেম সাময়িকভাবে বন্ধ আছে!", show_alert=True)
+            return
         user = get_user(user_id)
         min_w = data.get("min_withdraw", 5.0)
         min_ref = data.get("withdraw_min_ref", 2)
@@ -577,6 +756,18 @@ def callback_handler(call):
             data["users"][str(user_id)]["temp_data"]["method"] = method
             save_db(data)
         bot.send_message(call.message.chat.id, f"📱 <b>আপনার {method} নম্বরটি পাঠান:</b>", parse_mode="HTML")
+
+    elif call.data == "view_tx_history":
+        txs = [t for t in data.get("transactions", []) if str(t.get("user_id")) == str(user_id)][-10:]
+        if not txs:
+            bot.answer_callback_query(call.id, "📜 কোনো লেনদেনের হিস্ট্রি পাওয়া যায়নি!", show_alert=True)
+            return
+        lines = ["📜 <b>সাম্প্রতিক লেনদেনের হিস্ট্রি (সর্বশেষ ১০টি):</b>\n"]
+        for t in reversed(txs):
+            amt_v = float(t.get("amount", 0.0))
+            sign = "+" if amt_v >= 0 else ""
+            lines.append(f"• <b>{t.get('type')}</b>: <code>{sign}{amt_v:.2f} টাকা</code> — {t.get('desc')} <i>({t.get('timestamp', '')})</i>")
+        bot.send_message(call.message.chat.id, "\n".join(lines), parse_mode="HTML")
 
     elif call.data == "refresh_wallet":
         user = get_user(user_id)
@@ -709,10 +900,58 @@ def callback_handler(call):
         elif act == "broadcast_menu":
             markup = InlineKeyboardMarkup(row_width=1)
             markup.add(
+                make_inline_button("🖼️ Photo + Text + Button", callback_data="adm_bcast_rich", style="success"),
                 make_inline_button("📢 Text Broadcast", callback_data="adm_bcast_text", style="primary"),
                 make_inline_button("📌 Pin Broadcast", callback_data="adm_bcast_pin", style="primary")
             )
-            bot.send_message(call.message.chat.id, "📢 <b>Broadcast Panel:</b>", parse_mode="HTML", reply_markup=markup)
+            bot.send_message(call.message.chat.id, "📢 <b>Smart Broadcast Panel:</b>", parse_mode="HTML", reply_markup=markup)
+
+        elif act == "bcast_rich":
+            with db_lock:
+                d = load_db()
+                d["users"][str(user_id)]["state"] = "adm_bcast_step_caption"
+                d["users"][str(user_id)]["temp_data"]["bcast_draft"] = {}
+                save_db(d)
+            bot.send_message(
+                call.message.chat.id,
+                "📝 <b>ধাপ ২ (ক্যাপশন/লেখা):</b> ব্রডকাস্টের লেখা/ক্যাপশন লিখুন:\n<i>(HTML বা সাধারণ টেক্সট ব্যবহার করতে পারবেন)</i>",
+                parse_mode="HTML"
+            )
+
+        elif act == "bcast_confirm_send":
+            draft = user.get("temp_data", {}).get("bcast_draft", {})
+            if not draft or not draft.get("caption"):
+                bot.answer_callback_query(call.id, "❌ কোনো ব্রডকাস্ট ড্রাফট পাওয়া যায়নি!", show_alert=True)
+                return
+            photo_id = draft.get("photo_id")
+            caption = draft.get("caption", "")
+            markup = build_broadcast_markup(draft.get("buttons", ""))
+            bot.edit_message_text("⏳ <b>ব্রডকাস্ট পাঠানো হচ্ছে...</b>", call.message.chat.id, call.message.message_id, parse_mode="HTML")
+            succ, fail = 0, 0
+            for uid in list(data.get("users", {}).keys()):
+                try:
+                    if photo_id:
+                        bot.send_photo(int(uid), photo_id, caption=caption, parse_mode="HTML", reply_markup=markup)
+                    else:
+                        bot.send_message(int(uid), caption, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+                    succ += 1
+                except Exception:
+                    fail += 1
+                time.sleep(0.05)
+            with db_lock:
+                d = load_db()
+                d["users"][str(user_id)]["state"] = None
+                d["users"][str(user_id)]["temp_data"].pop("bcast_draft", None)
+                save_db(d)
+            bot.send_message(call.message.chat.id, f"✅ <b>ব্রডকাস্ট সম্পন্ন!</b>\nসফল: <b>{succ}</b> | ব্যর্থ: <b>{fail}</b>", parse_mode="HTML")
+
+        elif act == "bcast_cancel_send":
+            with db_lock:
+                d = load_db()
+                d["users"][str(user_id)]["state"] = None
+                d["users"][str(user_id)]["temp_data"].pop("bcast_draft", None)
+                save_db(d)
+            bot.edit_message_text("❌ ব্রডকাস্ট বাতিল করা হয়েছে।", call.message.chat.id, call.message.message_id)
 
         elif act in ["bcast_text", "bcast_pin"]:
             update_user(user_id, "state", f"adm_input_{act}")
@@ -791,9 +1030,169 @@ def callback_handler(call):
             update_user(user_id, "state", "adm_del_task_val")
             bot.send_message(call.message.chat.id, "যে টাস্ক ডিলিট করতে চান তার কী লিখুন (shortlink / captcha / micro_task / survey / watch_ads):")
 
+        elif act == "inspect_user":
+            update_user(user_id, "state", "adm_inspect_user_val")
+            bot.send_message(call.message.chat.id, "🔍 ইউজারের <b>User ID</b> অথবা <b>@username</b> লিখুন:", parse_mode="HTML")
+
+        elif act == "bulk_bonus_menu":
+            markup = InlineKeyboardMarkup(row_width=1)
+            markup.add(
+                make_inline_button("➕ Bulk Bonus (All Users)", callback_data="adm_bulk_add_all", style="success"),
+                make_inline_button("🎯 Bulk Bonus (Min Ref)", callback_data="adm_bulk_add_ref", style="success"),
+                make_inline_button("🔄 Reset Campaign Bonus", callback_data="adm_bulk_reset_camp", style="danger")
+            )
+            bot.send_message(call.message.chat.id, "🎁 <b>Bulk Balance / Bonus Control:</b>", parse_mode="HTML", reply_markup=markup)
+
+        elif act == "bulk_add_all":
+            update_user(user_id, "state", "adm_bulk_add_all_val")
+            bot.send_message(call.message.chat.id, "সব ইউজারকে বোনাস দিতে পরিমাণ লিখুন (যেমন `0.50`):")
+
+        elif act == "bulk_add_ref":
+            update_user(user_id, "state", "adm_bulk_add_ref_val")
+            bot.send_message(call.message.chat.id, "লিখুন: `MIN_REF BONUS_AMOUNT` (যেমন `3 1.00`)", parse_mode="Markdown")
+
+        elif act == "bulk_reset_camp":
+            with db_lock:
+                d = load_db()
+                camp_map = d.get("campaign_bonus_total", {})
+                for uid_k, amt_c in camp_map.items():
+                    if uid_k in d["users"]:
+                        d["users"][uid_k]["balance"] = max(0.0, d["users"][uid_k]["balance"] - float(amt_c))
+                        add_transaction(uid_k, "campaign_reset", -float(amt_c), "Campaign bonus reset by Admin")
+                d["campaign_bonus_total"] = {}
+                save_db(d)
+            bot.send_message(call.message.chat.id, "✅ ক্যাম্পেইন বোনাস রিসেট করা হয়েছে!")
+
+        elif act == "refer_tree":
+            update_user(user_id, "state", "adm_refer_tree_val")
+            bot.send_message(call.message.chat.id, "🌳 রেফার লিস্ট ও ফ্ল্যাগড রেফার দেখতে ইউজারের <b>User ID</b> লিখুন:", parse_mode="HTML")
+
+        elif act == "wd_mode_menu":
+            curr_mode = data.get("withdraw_mode", "manual")
+            curr_lim = data.get("auto_withdraw_limit", 20.0)
+            markup = InlineKeyboardMarkup(row_width=1)
+            markup.add(
+                make_inline_button("✋ Manual Approval Mode", callback_data="adm_wd_set_manual", style="primary"),
+                make_inline_button(f"⚡ Auto-Approve Under {curr_lim} BDT", callback_data="adm_wd_set_auto", style="success"),
+                make_inline_button("⏸️ Pause / Resume Withdraw", callback_data="adm_wd_toggle_pause", style="danger")
+            )
+            bot.send_message(call.message.chat.id, f"⚙️ <b>Withdraw Mode:</b> <code>{curr_mode}</code> | <b>Auto Limit:</b> <code>{curr_lim} টাকা</code>", parse_mode="HTML", reply_markup=markup)
+
+        elif act == "wd_set_manual":
+            with db_lock:
+                d = load_db()
+                d["withdraw_mode"] = "manual"
+                save_db(d)
+            bot.send_message(call.message.chat.id, "✅ Withdraw Mode সেট করা হয়েছে: <b>Manual Approval</b>", parse_mode="HTML")
+
+        elif act == "wd_set_auto":
+            update_user(user_id, "state", "adm_wd_auto_limit_val")
+            bot.send_message(call.message.chat.id, "অটো-অ্যাপ্রুভ সর্বোচ্চ লিমিট (টাকায়) লিখুন (যেমন `25`):")
+
+        elif act == "wd_toggle_pause":
+            with db_lock:
+                d = load_db()
+                d["withdraw_mode"] = "manual" if d.get("withdraw_mode") == "paused" else "paused"
+                st_m = d["withdraw_mode"]
+                save_db(d)
+            bot.send_message(call.message.chat.id, f"✅ Withdraw Mode now: <b>{st_m}</b>", parse_mode="HTML")
+
+        elif act == "receipt_cfg":
+            r_st = data.get("receipt_style", "vip")
+            r_mk = data.get("receipt_masking", True)
+            markup = InlineKeyboardMarkup(row_width=2)
+            markup.add(
+                make_inline_button("Style: VIP", callback_data="adm_rc_st_vip", style="success"),
+                make_inline_button("Style: Gold", callback_data="adm_rc_st_gold", style="primary"),
+                make_inline_button("Style: Slip", callback_data="adm_rc_st_slip", style="primary"),
+                make_inline_button(f"Masking: {'ON ✅' if r_mk else 'OFF ❌'}", callback_data="adm_rc_toggle_mask", style="danger")
+            )
+            bot.send_message(call.message.chat.id, f"🧾 <b>Receipt Config:</b> Style=<code>{r_st}</code> | Masking=<code>{r_mk}</code>", parse_mode="HTML", reply_markup=markup)
+
+        elif act in ["rc_st_vip", "rc_st_gold", "rc_st_slip"]:
+            chosen_st = act.replace("rc_st_", "")
+            with db_lock:
+                d = load_db()
+                d["receipt_style"] = chosen_st
+                save_db(d)
+            bot.send_message(call.message.chat.id, f"✅ Receipt Style সেট করা হয়েছে: <b>{chosen_st}</b>", parse_mode="HTML")
+
+        elif act == "rc_toggle_mask":
+            with db_lock:
+                d = load_db()
+                d["receipt_masking"] = not d.get("receipt_masking", True)
+                mk_s = d["receipt_masking"]
+                save_db(d)
+            bot.send_message(call.message.chat.id, f"✅ Number/ID Masking: <b>{'ON' if mk_s else 'OFF'}</b>", parse_mode="HTML")
+
+        elif act == "export_wd_report":
+            withs = data.get("pending_withdraws", {})
+            if not withs:
+                bot.send_message(call.message.chat.id, "❌ কোনো উইথড্র রেকর্ড পাওয়া যায়নি!")
+                return
+            report_lines = ["📄 WITHDRAWAL REPORT\n" + "=" * 28]
+            for wk, it in withs.items():
+                report_lines.append(
+                    f"ID: {wk} | Status: {it.get('status', 'pending')} | User: {it.get('user_id')} | "
+                    f"Method: {it.get('method', '')} | Number: {it.get('wallet')} | Amount: {float(it.get('gross_amount', it.get('amount', 0.0))):.2f}"
+                )
+            rep_txt = "\n".join(report_lines)
+            if len(rep_txt) <= 3800:
+                bot.send_message(call.message.chat.id, f"<code>{rep_txt}</code>", parse_mode="HTML")
+            else:
+                buf = io.BytesIO(rep_txt.encode("utf-8"))
+                buf.name = "withdraw_report.txt"
+                bot.send_document(call.message.chat.id, buf, caption="📄 Withdrawal Report")
+
+        elif act == "set_promo":
+            update_user(user_id, "state", "adm_set_promo_val")
+            bot.send_message(
+                call.message.chat.id,
+                "🎟️ প্রোমো কোড সেট করতে লিখুন:\n`CODE RATE LIMIT EXPIRY_HOURS`\n(যেমন: `BDT50 1.50 100 24`)",
+                parse_mode="Markdown"
+            )
+
+        elif act == "task_toggle_menu":
+            t_map = data.get("tasks", {})
+            markup = InlineKeyboardMarkup(row_width=1)
+            for tk, tv in t_map.items():
+                en_flag = tv.get("enabled", True)
+                status_lbl = "ON 🟢" if en_flag else "OFF 🔴"
+                markup.add(make_inline_button(f"{tk}: {status_lbl}", callback_data=f"adm_ttog_{tk}", style="primary"))
+            markup.add(make_inline_button("🔄 Reset All Today's Task Counts", callback_data="adm_reset_today_tasks", style="danger"))
+            bot.send_message(call.message.chat.id, "🎛️ <b>Task Enable/Disable & Daily Limit Reset:</b>", parse_mode="HTML", reply_markup=markup)
+
+        elif act == "reset_today_tasks":
+            today_s = get_dhaka_today_str()
+            with db_lock:
+                d = load_db()
+                for uk in d.get("users", {}):
+                    d["users"][uk].setdefault("daily_task_counts", {})[today_s] = {}
+                save_db(d)
+            bot.send_message(call.message.chat.id, "✅ আজকের সব ইউজারের ডেইলি টাস্ক কাউন্ট রিসেট করা হয়েছে!")
+
+        elif act == "force_lb_now":
+            with db_lock:
+                d = load_db()
+                winners = execute_leaderboard_payout(d, manual_trigger=True)
+                save_db(d)
+            summary_txt = "\n".join(winners) if winners else "কোনো যোগ্য বিজয়ী ছিল না (রেফার ০)।"
+            bot.send_message(call.message.chat.id, f"🏆 <b>Leaderboard Payout & Reset Completed!</b>\n\n{summary_txt}", parse_mode="HTML")
+
         elif act == "restart":
             bot.send_message(call.message.chat.id, "🔄 <b>Bot Server Process Restarting...</b>", parse_mode="HTML")
             os.execl(sys.executable, sys.executable, *sys.argv)
+
+    elif call.data.startswith("adm_ttog_") and int(user_id) == ADMIN_ID:
+        tk = call.data.replace("adm_ttog_", "")
+        with db_lock:
+            d = load_db()
+            if tk in d.get("tasks", {}):
+                curr_e = d["tasks"][tk].get("enabled", True)
+                d["tasks"][tk]["enabled"] = not curr_e
+                new_s = "ON 🟢" if d["tasks"][tk]["enabled"] else "OFF 🔴"
+                save_db(d)
+                bot.answer_callback_query(call.id, f"{tk} -> {new_s}", show_alert=True)
 
     elif call.data.startswith("del_cbtn_") and int(user_id) == ADMIN_ID:
         btn_n = call.data.replace("del_cbtn_", "")
@@ -857,6 +1256,7 @@ def callback_handler(call):
                 u_id = str(item["user_id"])
                 gross_amt = item.get("gross_amount", item["amount"])
                 method = item.get("method", "বিকাশ/নগদ")
+                u_name = data.get("users", {}).get(u_id, {}).get("name", "User")
 
                 if act == "appr":
                     item["status"] = "approved"
@@ -869,10 +1269,15 @@ def callback_handler(call):
 
                     pay_ch = data.get("payment_proof_channel", "")
                     if pay_ch:
-                        try:
-                            bot.send_message(pay_ch, f"🎉 <b>New Payment Paid Out!</b>\n\n👤 User: <code>{u_id}</code>\n💳 Method: <b>{method}</b>\n📱 Number: <code>{item['wallet']}</code>\n💰 Amount: <b>{gross_amt:.2f} টাকা</b>\n⚡ Status: Approved ✅", parse_mode="HTML")
-                        except Exception as e:
-                            pass
+                        send_channel_payment_receipt(
+                            channel_username=pay_ch,
+                            user_id=u_id,
+                            user_name=u_name,
+                            method=method,
+                            wallet=item["wallet"],
+                            amount=gross_amt,
+                            receipt_id=w_key.upper()
+                        )
                 else:
                     item["status"] = "rejected"
                     data["users"][u_id]["balance"] += gross_amt
@@ -958,6 +1363,41 @@ def handle_text_messages(message):
             bot.send_message(message.chat.id, "❌ <b>ভুল কোড!</b> পুনরায় চেষ্টার জন্য বাটন প্রেস করুন।", parse_mode="HTML", reply_markup=get_main_menu(user_id))
         return
 
+    # Promo Code Redeem Handler
+    if state == "user_redeem_promo_code":
+        code_in = txt.upper()
+        with db_lock:
+            d = load_db()
+            promos = d.get("promo_codes", {})
+            p_info = promos.get(code_in)
+            if not p_info:
+                update_user(user_id, "state", None)
+                bot.send_message(message.chat.id, "❌ <b>ভুল বা অকার্যকর প্রোমো কোড!</b>", parse_mode="HTML", reply_markup=get_my_works_menu())
+                return
+            if time.time() > p_info.get("expires_at", 0):
+                update_user(user_id, "state", None)
+                bot.send_message(message.chat.id, "⌛ <b>এই প্রোমো কোডের মেয়াদ শেষ হয়ে গেছে!</b>", parse_mode="HTML", reply_markup=get_my_works_menu())
+                return
+            if len(p_info.get("redeemed_by", [])) >= p_info.get("limit", 0):
+                update_user(user_id, "state", None)
+                bot.send_message(message.chat.id, "❌ <b>এই প্রোমো কোডের রিডিম লিমিট শেষ হয়ে গেছে!</b>", parse_mode="HTML", reply_markup=get_my_works_menu())
+                return
+            if str(user_id) in p_info.get("redeemed_by", []) or code_in in d["users"][str(user_id)].get("redeemed_promos", []):
+                update_user(user_id, "state", None)
+                bot.send_message(message.chat.id, "⚠️ <b>আপনি ইতিমধ্যেই এই প্রোমো কোডটি ব্যবহার করেছেন!</b>", parse_mode="HTML", reply_markup=get_my_works_menu())
+                return
+
+            p_rate = float(p_info.get("rate", 0.0))
+            d["users"][str(user_id)]["balance"] += p_rate
+            d["users"][str(user_id)].setdefault("redeemed_promos", []).append(code_in)
+            p_info.setdefault("redeemed_by", []).append(str(user_id))
+            d["users"][str(user_id)]["state"] = None
+            save_db(d)
+            add_transaction(user_id, "promo_code", p_rate, f"Redeemed Promo Code {code_in}")
+
+        bot.send_message(message.chat.id, f"🎉 <b>অভিনন্দন!</b> <code>{code_in}</code> কোড রিডিম করে <b>{p_rate:.2f} টাকা</b> বোনাস পেয়েছেন!", parse_mode="HTML", reply_markup=get_my_works_menu())
+        return
+
     # ==================== USER FLOW STATES ====================
     if state == "enter_bdt_wallet":
         if len(txt) < 10 or not re.match(r'^[0-9]+$', txt):
@@ -992,25 +1432,59 @@ def handle_text_messages(message):
 
             wallet = user["temp_data"].get("wallet", "")
             method = user["temp_data"].get("method", "বিকাশ")
+            wd_mode = data.get("withdraw_mode", "manual")
+            auto_lim = float(data.get("auto_withdraw_limit", 20.0))
+            is_auto_approved = (wd_mode == "auto" and amt <= auto_lim and not data.get("anti_fraud_enabled", True) or (wd_mode == "auto" and amt <= auto_lim and user.get("rejected_tasks", 0) < 3))
+
+            w_key = f"w_{user_id}_{int(time.time())}"
             with db_lock:
                 data = load_db()
                 data["users"][str(user_id)]["balance"] -= amt
-                w_key = f"w_{user_id}_{int(time.time())}"
-                data["pending_withdraws"][w_key] = {
-                    "user_id": user_id,
-                    "method": method,
-                    "wallet": wallet,
-                    "gross_amount": amt,
-                    "fee_amount": fee_amt,
-                    "net_amount": net_amt,
-                    "amount": net_amt,
-                    "status": "pending",
-                    "time": time.strftime("%Y-%m-%d %H:%M:%S")
-                }
-                add_transaction(user_id, "withdraw_pending", -amt, f"Withdrawal request {w_key}")
+                if is_auto_approved:
+                    data["users"][str(user_id)]["total_withdraw"] += amt
+                    data["pending_withdraws"][w_key] = {
+                        "user_id": user_id,
+                        "method": method,
+                        "wallet": wallet,
+                        "gross_amount": amt,
+                        "fee_amount": fee_amt,
+                        "net_amount": net_amt,
+                        "amount": net_amt,
+                        "status": "approved",
+                        "time": time.strftime("%Y-%m-%d %H:%M:%S")
+                    }
+                    add_transaction(user_id, "withdraw_auto_paid", -amt, f"Auto withdrawal {w_key}")
+                else:
+                    data["pending_withdraws"][w_key] = {
+                        "user_id": user_id,
+                        "method": method,
+                        "wallet": wallet,
+                        "gross_amount": amt,
+                        "fee_amount": fee_amt,
+                        "net_amount": net_amt,
+                        "amount": net_amt,
+                        "status": "pending",
+                        "time": time.strftime("%Y-%m-%d %H:%M:%S")
+                    }
+                    add_transaction(user_id, "withdraw_pending", -amt, f"Withdrawal request {w_key}")
                 save_db(data)
 
             update_user(user_id, "state", None)
+
+            if is_auto_approved:
+                pay_ch = data.get("payment_proof_channel", "")
+                if pay_ch:
+                    send_channel_payment_receipt(
+                        channel_username=pay_ch,
+                        user_id=user_id,
+                        user_name=user.get("name", "User"),
+                        method=method,
+                        wallet=wallet,
+                        amount=amt,
+                        receipt_id=w_key.upper()
+                    )
+                bot.send_message(message.chat.id, f"✅ <b>আপনার {amt:.2f} টাকা ({method}) উইথড্র অটোমেটিক সাকসেস হয়েছে!</b>", parse_mode="HTML", reply_markup=get_main_menu(user_id))
+                return
 
             # Notify Admin
             try:
@@ -1066,7 +1540,189 @@ def handle_text_messages(message):
 
     # ==================== ADMIN INPUT STATES ====================
     if int(user_id) == ADMIN_ID and state:
-        if state == "adm_input_add_ch":
+        if state == "adm_bcast_step_caption":
+            if not txt:
+                bot.send_message(message.chat.id, "❌ দয়া করে ব্রডকাস্টের ক্যাপশন/লেখা লিখুন:")
+                return
+            with db_lock:
+                d = load_db()
+                d["users"][str(user_id)]["temp_data"].setdefault("bcast_draft", {})["caption"] = txt
+                d["users"][str(user_id)]["state"] = "adm_bcast_step_photo"
+                save_db(d)
+            bot.send_message(
+                message.chat.id,
+                "🖼️ <b>ফটো সেন্ড করুন:</b> ব্রডকাস্টের জন্য ছবি পাঠান (ছবি না চাইলে <code>skip</code> লিখুন):",
+                parse_mode="HTML"
+            )
+            return
+
+        elif state == "adm_bcast_step_photo":
+            photo_id = message.photo[-1].file_id if message.photo else None
+            if not photo_id and txt.lower() != "skip":
+                bot.send_message(message.chat.id, "❌ দয়া করে একটি <b>ফটো</b> পাঠান অথবা <code>skip</code> লিখুন:", parse_mode="HTML")
+                return
+            with db_lock:
+                d = load_db()
+                d["users"][str(user_id)]["temp_data"].setdefault("bcast_draft", {})["photo_id"] = photo_id
+                d["users"][str(user_id)]["state"] = "adm_bcast_step_buttons"
+                save_db(d)
+            bot.send_message(
+                message.chat.id,
+                "🔘 <b>ধাপ ৩ (ইনলাইন বাটন সেট করা):</b> প্রতি লাইনে একটি করে বাটন লিখুন:\n<code>বাটনের নাম | https://লিংক</code>\n<i>(বাটন না চাইলে <code>skip</code> লিখুন)</i>",
+                parse_mode="HTML"
+            )
+            return
+
+        elif state == "adm_bcast_step_buttons":
+            with db_lock:
+                d = load_db()
+                d["users"][str(user_id)]["temp_data"].setdefault("bcast_draft", {})["buttons"] = txt
+                d["users"][str(user_id)]["state"] = None
+                draft = d["users"][str(user_id)]["temp_data"]["bcast_draft"]
+                save_db(d)
+
+            preview_markup = build_broadcast_markup(txt)
+            photo_id = draft.get("photo_id")
+            caption = draft.get("caption", "")
+
+            try:
+                if photo_id:
+                    bot.send_photo(message.chat.id, photo_id, caption=caption, parse_mode="HTML", reply_markup=preview_markup)
+                else:
+                    bot.send_message(message.chat.id, caption, parse_mode="HTML", reply_markup=preview_markup, disable_web_page_preview=True)
+            except Exception as e:
+                bot.send_message(message.chat.id, f"⚠️ প্রিভিউ এরর: {e}")
+                return
+
+            confirm_kb = InlineKeyboardMarkup(row_width=2)
+            confirm_kb.add(
+                make_inline_button("✅ Confirm & Send Now", callback_data="adm_bcast_confirm_send", style="success"),
+                make_inline_button("❌ Cancel", callback_data="adm_bcast_cancel_send", style="danger")
+            )
+            bot.send_message(message.chat.id, "👆 <b>ধাপ ৪ (Preview & Confirm):</b> নিচের বাটনে চাপ দিয়ে কনফার্ম করুন:", parse_mode="HTML", reply_markup=confirm_kb)
+            return
+
+        elif state == "adm_inspect_user_val":
+            query_q = txt.lstrip("@").strip().lower()
+            found_uid = None
+            found_u = None
+            for uk, uv in data.get("users", {}).items():
+                if uk.lower() == query_q or str(uv.get("username", "")).lower().lstrip("@") == query_q:
+                    found_uid = uk
+                    found_u = uv
+                    break
+            update_user(user_id, "state", None)
+            if not found_u:
+                bot.send_message(message.chat.id, "❌ ইউজার খুঁজে পাওয়া যায়নি!")
+                return
+            recent_txs = [t for t in data.get("transactions", []) if str(t.get("user_id")) == found_uid][-5:]
+            tx_block = "\n".join([f"• {t.get('type')}: {float(t.get('amount', 0.0)):.2f} ({t.get('timestamp', '')})" for t in reversed(recent_txs)]) or "নেই"
+            last_act_str = datetime.fromtimestamp(found_u.get("last_active", 0)).strftime("%Y-%m-%d %H:%M:%S") if found_u.get("last_active") else "N/A"
+            info_msg = (
+                f"🔍 <b>User Inspector:</b> <code>{found_uid}</code>\n"
+                f"🏷️ নাম: <b>{found_u.get('name')}</b> (@{found_u.get('username', '')})\n"
+                f"💰 ব্যালেন্স: <b>{found_u.get('balance', 0.0):.2f} টাকা</b>\n"
+                f"👥 মোট রেফার: <b>{found_u.get('referrals', 0)} জন</b>\n"
+                f"🔗 Referred By: <code>{found_u.get('referred_by')}</code>\n"
+                f"✅ কমপ্লিট টাস্ক: <b>{found_u.get('completed_tasks', 0)}</b> | ❌ রিজেক্ট টাস্ক: <b>{found_u.get('rejected_tasks', 0)}</b>\n"
+                f"🕒 লাস্ট অ্যাক্টিভ: <code>{last_act_str}</code>\n\n"
+                f"📜 <b>সাম্প্রতিক লেনদেন:</b>\n{tx_block}"
+            )
+            bot.send_message(message.chat.id, info_msg, parse_mode="HTML")
+            return
+
+        elif state == "adm_bulk_add_all_val":
+            try:
+                b_val = float(txt)
+                with db_lock:
+                    d = load_db()
+                    for uk in d.get("users", {}):
+                        d["users"][uk]["balance"] += b_val
+                        d.setdefault("campaign_bonus_total", {})[uk] = d.get("campaign_bonus_total", {}).get(uk, 0.0) + b_val
+                        add_transaction(uk, "bulk_bonus", b_val, "Bulk bonus to all users")
+                    save_db(d)
+                bot.send_message(message.chat.id, f"✅ সব ইউজারকে <b>{b_val:.2f} টাকা</b> বোনাস দেওয়া হয়েছে!", parse_mode="HTML")
+            except ValueError:
+                bot.send_message(message.chat.id, "❌ সঠিক সংখ্যা লিখুন।")
+            update_user(user_id, "state", None)
+            return
+
+        elif state == "adm_bulk_add_ref_val":
+            try:
+                m_ref_s, b_val_s = txt.split()
+                m_ref = int(m_ref_s)
+                b_val = float(b_val_s)
+                cnt_u = 0
+                with db_lock:
+                    d = load_db()
+                    for uk, uv in d.get("users", {}).items():
+                        if uv.get("referrals", 0) >= m_ref:
+                            d["users"][uk]["balance"] += b_val
+                            d.setdefault("campaign_bonus_total", {})[uk] = d.get("campaign_bonus_total", {}).get(uk, 0.0) + b_val
+                            add_transaction(uk, "bulk_ref_bonus", b_val, f"Bulk bonus for >={m_ref} refs")
+                            cnt_u += 1
+                    save_db(d)
+                bot.send_message(message.chat.id, f"✅ <b>{cnt_u}</b> জন ইউজারকে <b>{b_val:.2f} টাকা</b> বোনাস দেওয়া হয়েছে!", parse_mode="HTML")
+            except Exception:
+                bot.send_message(message.chat.id, "❌ ফরম্যাট: `MIN_REF BONUS_AMOUNT`", parse_mode="Markdown")
+            update_user(user_id, "state", None)
+            return
+
+        elif state == "adm_refer_tree_val":
+            u_q = txt.strip()
+            u_obj = data.get("users", {}).get(u_q)
+            update_user(user_id, "state", None)
+            if not u_obj:
+                bot.send_message(message.chat.id, "❌ ইউজার পাওয়া যায়নি!")
+                return
+            ref_l = u_obj.get("referral_list", [])
+            fl_l = u_obj.get("flagged_referrals", [])
+            ref_txt = "\n".join([f"• <code>{r.get('id')}</code> ({r.get('name')})" for r in ref_l[-15:]]) or "নেই"
+            fl_txt = "\n".join([f"🚩 <code>{f.get('id')}</code> — {f.get('reason')}" for f in fl_l[-10:]]) or "নেই"
+            bot.send_message(
+                message.chat.id,
+                f"🌳 <b>Referral Tree for</b> <code>{u_q}</code>\n\n<b>Verified Referrals ({len(ref_l)}):</b>\n{ref_txt}\n\n<b>Flagged Referrals ({len(fl_l)}):</b>\n{fl_txt}",
+                parse_mode="HTML"
+            )
+            return
+
+        elif state == "adm_wd_auto_limit_val":
+            try:
+                lim_v = float(txt)
+                with db_lock:
+                    d = load_db()
+                    d["withdraw_mode"] = "auto"
+                    d["auto_withdraw_limit"] = lim_v
+                    save_db(d)
+                bot.send_message(message.chat.id, f"✅ Auto-Withdraw চালু হয়েছে! লিমিট: <b>{lim_v:.2f} টাকা</b>", parse_mode="HTML")
+            except ValueError:
+                bot.send_message(message.chat.id, "❌ সঠিক সংখ্যা লিখুন।")
+            update_user(user_id, "state", None)
+            return
+
+        elif state == "adm_set_promo_val":
+            try:
+                p_code, p_rate_s, p_lim_s, p_exp_s = txt.split()
+                code_up = p_code.strip().upper()
+                p_rate = float(p_rate_s)
+                p_lim = int(p_lim_s)
+                p_exp_hrs = float(p_exp_s)
+                with db_lock:
+                    d = load_db()
+                    d.setdefault("promo_codes", {})[code_up] = {
+                        "rate": p_rate,
+                        "limit": p_lim,
+                        "expires_at": time.time() + (p_exp_hrs * 3600.0),
+                        "redeemed_by": []
+                    }
+                    save_db(d)
+                bot.send_message(message.chat.id, f"✅ Promo Code <code>{code_up}</code> সেট হয়েছে! Rate: <b>{p_rate:.2f} টাকা</b> | Limit: <b>{p_lim}</b> | Expiry: <b>{p_exp_hrs}h</b>", parse_mode="HTML")
+            except Exception:
+                bot.send_message(message.chat.id, "❌ ফরম্যাট: `CODE RATE LIMIT EXPIRY_HOURS`", parse_mode="Markdown")
+            update_user(user_id, "state", None)
+            return
+
+        elif state == "adm_input_add_ch":
             if txt.startswith("@"):
                 with db_lock:
                     data = load_db()
@@ -1132,7 +1788,8 @@ def handle_text_messages(message):
                 lnk, rate, lim, desc = txt.split(" ", 3)
                 with db_lock:
                     data = load_db()
-                    data["tasks"]["shortlink"] = {"link": lnk, "rate": float(rate), "limit": int(lim), "desc": desc}
+                    en_old = data["tasks"].get("shortlink", {}).get("enabled", True)
+                    data["tasks"]["shortlink"] = {"link": lnk, "rate": float(rate), "limit": int(lim), "desc": desc, "enabled": en_old}
                     save_db(data)
                 bot.send_message(message.chat.id, "✅ Shortlink Task Updated!")
             except:
@@ -1145,7 +1802,8 @@ def handle_text_messages(message):
                 rate, lim, desc = txt.split(" ", 2)
                 with db_lock:
                     data = load_db()
-                    data["tasks"]["captcha"] = {"rate": float(rate), "limit": int(lim), "desc": desc}
+                    en_old = data["tasks"].get("captcha", {}).get("enabled", True)
+                    data["tasks"]["captcha"] = {"rate": float(rate), "limit": int(lim), "desc": desc, "enabled": en_old}
                     save_db(data)
                 bot.send_message(message.chat.id, "✅ Captcha Task Updated!")
             except:
@@ -1158,7 +1816,8 @@ def handle_text_messages(message):
                 lnk, rate, lim, req = txt.split(" ", 3)
                 with db_lock:
                     data = load_db()
-                    data["tasks"]["micro_task"] = {"link": lnk, "rate": float(rate), "limit": int(lim), "req": req, "desc": "Micro Task"}
+                    en_old = data["tasks"].get("micro_task", {}).get("enabled", True)
+                    data["tasks"]["micro_task"] = {"link": lnk, "rate": float(rate), "limit": int(lim), "req": req, "desc": "Micro Task", "enabled": en_old}
                     save_db(data)
                 bot.send_message(message.chat.id, "✅ Micro Task Updated!")
             except:
@@ -1171,7 +1830,8 @@ def handle_text_messages(message):
                 lnk, rate, desc = txt.split(" ", 2)
                 with db_lock:
                     data = load_db()
-                    data["tasks"]["survey"] = {"link": lnk, "rate": float(rate), "desc": desc}
+                    en_old = data["tasks"].get("survey", {}).get("enabled", True)
+                    data["tasks"]["survey"] = {"link": lnk, "rate": float(rate), "desc": desc, "enabled": en_old}
                     save_db(data)
                 bot.send_message(message.chat.id, "✅ Survey & Apps Task Updated!")
             except:
@@ -1357,8 +2017,11 @@ def handle_text_messages(message):
                f"📤 মোট উইথড্র: <b>{user['total_withdraw']:.2f} টাকা</b>\n"
                f"⏳ পেন্ডিং টাস্ক: <b>{user['pending_tasks']} টি</b>\n"
                f"❌ রিজেক্ট টাস্ক: <b>{user['rejected_tasks']} টি</b>")
-        markup = InlineKeyboardMarkup()
-        markup.add(make_inline_button("🔄 রিফ্রেশ করুন", callback_data="refresh_wallet", style="primary"))
+        markup = InlineKeyboardMarkup(row_width=2)
+        markup.add(
+            make_inline_button("🔄 রিফ্রেশ করুন", callback_data="refresh_wallet", style="primary"),
+            make_inline_button("📜 History", callback_data="view_tx_history", style="success")
+        )
         bot.send_message(message.chat.id, msg, parse_mode="HTML", reply_markup=markup)
 
     elif txt == TXT_REFER:
@@ -1387,7 +2050,14 @@ def handle_text_messages(message):
     elif txt == TXT_MY_WORKS:
         bot.send_message(message.chat.id, "🛠️ <b>My Works Panel:</b>\n\nপছন্দের টাস্ক বেছে নিন:", parse_mode="HTML", reply_markup=get_my_works_menu())
 
+    elif txt == "🎟️ 𝑷𝒓𝒐𝒎𝒐 𝑪𝒐𝒅𝒆":
+        update_user(user_id, "state", "user_redeem_promo_code")
+        bot.send_message(message.chat.id, "🎟️ <b>আপনার প্রোমো কোডটি লিখে পাঠান:</b>", parse_mode="HTML")
+
     elif txt == "🎯 𝑻𝒂𝒔𝒌 & 𝑬𝒂𝒓𝒏":
+        if not data.get("tasks", {}).get("micro_task", {}).get("enabled", True):
+            bot.send_message(message.chat.id, "⏸️ এই টাস্কটি বর্তমানে সাময়িকভাবে বন্ধ আছে।")
+            return
         cond = data["unlock_conditions"].get("task_earn", {"ref": 0})
         if user.get("referrals", 0) < cond["ref"]:
             bot.send_message(message.chat.id, f"🔒 <b>এই কাজ থেকে আয় করতে অন্তত {cond['ref']} জন বন্ধুকে শেয়ার করুন।</b>", parse_mode="HTML")
@@ -1396,6 +2066,9 @@ def handle_text_messages(message):
             bot.send_message(message.chat.id, f"🎯 <b>Micro Task:</b>\n{data['tasks']['micro_task']['desc']}\nLink: {data['tasks']['micro_task']['link']}\n\nকাজ শেষ করে নিচে প্রুফ স্ক্রিনশট পাঠান:", parse_mode="HTML")
 
     elif txt == "📺 𝑾𝒂𝒕𝒄𝒉 𝑨𝒅𝒔":
+        if not data.get("tasks", {}).get("watch_ads", {}).get("enabled", True):
+            bot.send_message(message.chat.id, "⏸️ এই টাস্কটি বর্তমানে সাময়িকভাবে বন্ধ আছে।")
+            return
         cond = data["unlock_conditions"].get("watch_ads", {"ref": 0})
         if user.get("referrals", 0) < cond["ref"]:
             bot.send_message(message.chat.id, f"🔒 <b>এই কাজ আনলক করতে অন্তত {cond['ref']} জন বন্ধুকে শেয়ার করুন।</b>", parse_mode="HTML")
@@ -1406,12 +2079,18 @@ def handle_text_messages(message):
             bot.send_message(message.chat.id, f"📺 <b>Watch Ads Task:</b>\n{ad_task['desc']}\nReward Rate: {ad_task['rate']} টাকা", parse_mode="HTML", reply_markup=markup)
 
     elif txt == "🌐 𝑺𝒉𝒐𝒓𝒕𝒍𝒊𝒏𝒌 𝑩𝒐𝒏𝒖𝒔":
+        if not data.get("tasks", {}).get("shortlink", {}).get("enabled", True):
+            bot.send_message(message.chat.id, "⏸️ এই টাস্কটি বর্তমানে সাময়িকভাবে বন্ধ আছে।")
+            return
         st = data["tasks"]["shortlink"]
         markup = InlineKeyboardMarkup()
         markup.add(make_inline_button("🔗 Open Shortlink", url=st["link"], style="success"))
         bot.send_message(message.chat.id, f"🌐 <b>Shortlink Task:</b>\n{st['desc']}\nLink: {st['link']}\nRate: {st['rate']} টাকা", parse_mode="HTML", reply_markup=markup)
 
     elif txt == "📋 𝑺𝒖𝒓𝒗𝒆𝒚 & 𝑮𝒂𝒎𝒆𝒔":
+        if not data.get("tasks", {}).get("survey", {}).get("enabled", True):
+            bot.send_message(message.chat.id, "⏸️ এই টাস্কটি বর্তমানে সাময়িকভাবে বন্ধ আছে।")
+            return
         cond = data["unlock_conditions"].get("survey_apps", {"ref": 0})
         if user.get("referrals", 0) < cond["ref"]:
             bot.send_message(message.chat.id, f"🔒 <b>এই সার্ভে কাজ আনলক করতে অন্তত {cond['ref']} জন রেফার লাগবে।</b>", parse_mode="HTML")
@@ -1422,6 +2101,9 @@ def handle_text_messages(message):
             bot.send_message(message.chat.id, f"📋 <b>Survey Task:</b>\n{sv['desc']}\nRate: {sv['rate']} টাকা", parse_mode="HTML", reply_markup=markup)
 
     elif txt == "⌨️ 𝑪𝒂𝒑𝒕𝒄𝒉𝒂 𝑬𝒂𝒓𝒏":
+        if not data.get("tasks", {}).get("captcha", {}).get("enabled", True):
+            bot.send_message(message.chat.id, "⏸️ এই টাস্কটি বর্তমানে সাময়িকভাবে বন্ধ আছে।")
+            return
         cond = data["unlock_conditions"].get("captcha_earn", {"ref": 0})
         if user.get("referrals", 0) < cond["ref"]:
             bot.send_message(message.chat.id, f"🔒 <b>ক্যাপচা আয় আনলক করতে অন্তত {cond['ref']} জন রেফার লাগবে।</b>", parse_mode="HTML")
@@ -1447,6 +2129,9 @@ def handle_text_messages(message):
         bot.send_message(message.chat.id, "Main Menu", reply_markup=get_main_menu(user_id))
 
     elif txt == TXT_WITHDRAW:
+        if data.get("withdraw_mode") == "paused":
+            bot.send_message(message.chat.id, "⏸️ <b>উইথড্র সিস্টেম সাময়িকভাবে বন্ধ আছে।</b>", parse_mode="HTML")
+            return
         msg = f"📥 <b>Withdrawal System</b>\n\nআপনার ব্যালেন্স: <b>{user['balance']:.2f} টাকা</b>\nমিনিমাম উইথড্র: <b>{data.get('min_withdraw', 5.0)} টাকা</b>\n\nপেমেন্ট মেথড সিলেক্ট করুন:"
         markup = InlineKeyboardMarkup(row_width=2)
         markup.add(
